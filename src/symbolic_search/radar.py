@@ -19,6 +19,10 @@ Usage:
     print(result.f1)          # 0.694
     print(result.depth)       # 3
     print(result.guaranteed)  # True (strict mode)
+
+    # Rank formulas by area under the ROC curve instead of F1
+    result = radar.search(mode="fast", objective="auc")
+    print(result.auc, result.score)   # score is the objective's value
 """
 
 from __future__ import annotations
@@ -64,12 +68,16 @@ class RadarResult:
     pruned_auroc: int = 0
     pruned_youden: int = 0
     heuristic_stats: dict = field(default_factory=dict)
+    auc: float = 0.5  # direction-free AUROC of the formula on the search rows
+    objective: str = "f1"  # what the search maximised: "f1" or "auc"
+    score: float = 0.0  # value of the objective for the formula (f1 or auc)
 
     def summary(self) -> str:
         g = "GUARANTEED optimal" if self.guaranteed else "best found (no guarantee)"
         return (
             f"Formula: {self.formula}\n"
-            f"F1: {self.f1:.4f} | Depth: {self.depth} | {g}\n"
+            f"F1: {self.f1:.4f} | AUROC: {self.auc:.4f} | objective: {self.objective}\n"
+            f"Depth: {self.depth} | {g}\n"
             f"Target: {self.target:.3f} | Met: {self.target_met}\n"
             f"Expansions: {self.expansions} | Time: {self.time_seconds:.1f}s\n"
             f"Mode: {self.mode} | Monotone saved: {self.pruned_monotone} | "
@@ -99,8 +107,10 @@ class TheoryRadar:
         binary_ops: Binary operations to search. Default: full set (10).
         unary_ops: Unary operations to search. Default: full set (8).
         projection: Feature projection method. Options:
-            None (raw features only), "pca", "tucker", "kernel",
-            "neural", or a list of these for combined projections.
+            None (raw features only), "pca", "pls", "tucker", "kernel",
+            "neural", "sparse_pca", "mahalanobis", or a list of these for
+            combined projections. "pls" and "mahalanobis" are fitted with
+            the labels, so fit them on training rows only.
             Projections give formulas implicit access to ALL features.
         n_projection_components: Number of projection components. Default: 8.
         ensemble_k: Number of top formulas to keep as an ensemble.
@@ -206,6 +216,7 @@ class TheoryRadar:
         auroc_threshold: float = 0.55,
         timeout: float = 300.0,
         verbose: bool = True,
+        objective: str = "f1",
     ) -> RadarResult:
         """Run Theory Radar search.
 
@@ -222,6 +233,14 @@ class TheoryRadar:
             auroc_threshold: For fast mode, prune formulas below this AUROC.
             timeout: For auto mode, seconds before switching to fast.
             verbose: Print progress.
+            objective: "f1" (default) keeps the formula whose best threshold
+                gives the highest F1. "auc" keeps the formula with the highest
+                direction-free AUROC, which needs no threshold. Use "auc" when
+                the classes are near balance or the signal is a small shift in
+                a rate: there F1 is almost as high for calling every row
+                positive as for any formula. With "auc", f1_target is read as
+                a target on the AUROC, the F1 bounds are not used, no
+                optimality is claimed, and mode "youden" is not available.
 
         Returns:
             RadarResult with the best formula found. If ensemble_k > 1,
@@ -232,6 +251,11 @@ class TheoryRadar:
         if n_subspaces > 1. Validation holdout is used if
         validation_fraction > 0.
         """
+        if objective not in ("f1", "auc"):
+            raise ValueError(f"Unknown objective: {objective}. Options: 'f1', 'auc'.")
+        if objective == "auc" and mode == "youden":
+            raise ValueError("mode='youden' prunes by an F1 ceiling; use objective='f1' with it.")
+
         # Use augmented features (raw + projections)
         X_search = self._aug_X
         names_search = self._aug_names
@@ -292,6 +316,7 @@ class TheoryRadar:
                     auroc_threshold,
                     timeout,
                     verbose and trial == 0,
+                    objective=objective,
                 )
             elif mode == "strict":
                 result = sub_radar._search(
@@ -300,6 +325,7 @@ class TheoryRadar:
                     max_expansions,
                     auroc_prune=None,
                     verbose=verbose and trial == 0,
+                    objective=objective,
                 )
             elif mode == "fast":
                 result = sub_radar._search(
@@ -308,6 +334,7 @@ class TheoryRadar:
                     max_expansions,
                     auroc_prune=auroc_threshold,
                     verbose=verbose and trial == 0,
+                    objective=objective,
                 )
             elif mode == "youden":
                 result = sub_radar._search(
@@ -325,11 +352,12 @@ class TheoryRadar:
                     max_expansions,
                     auroc_threshold,
                     verbose=verbose and trial == 0,
+                    objective=objective,
                 )
             else:
                 raise ValueError(f"Unknown mode: {mode}.")
 
-            if best_result is None or result.f1 > best_result.f1:
+            if best_result is None or result.score > best_result.score:
                 best_result = result
 
         if verbose and self.n_subspaces > 1:
@@ -564,7 +592,9 @@ class TheoryRadar:
 
         return best_radar, best_result
 
-    def _adaptive_search(self, f1_target, max_depth, max_expansions, auroc_threshold, verbose):
+    def _adaptive_search(
+        self, f1_target, max_depth, max_expansions, auroc_threshold, verbose, objective="f1"
+    ):
         """Funnel beam search: wide at shallow depths, narrow at deep.
 
         Uses A* priority (depth + h) to decide which nodes deserve
@@ -597,6 +627,7 @@ class TheoryRadar:
             max_expansions // 2,
             auroc_prune=auroc_threshold,
             verbose=verbose,
+            objective=objective,
         )
 
         if effective_depth <= 3:
@@ -611,8 +642,9 @@ class TheoryRadar:
                 max(bw * 100, 2000),
                 auroc_prune=auroc_threshold,
                 verbose=verbose,
+                objective=objective,
             )
-            if deeper.f1 > best_result.f1:
+            if deeper.score > best_result.score:
                 best_result = deeper
                 if verbose:
                     log.info(
@@ -624,7 +656,16 @@ class TheoryRadar:
 
         return best_result
 
-    def _auto(self, f1_target, max_depth, max_expansions, auroc_threshold, timeout, verbose):
+    def _auto(
+        self,
+        f1_target,
+        max_depth,
+        max_expansions,
+        auroc_threshold,
+        timeout,
+        verbose,
+        objective="f1",
+    ):
         """Auto mode: try strict first, fall back to fast."""
         if verbose:
             log.info("Theory Radar AUTO: trying strict A* (%.0fs timeout)...", timeout)
@@ -637,6 +678,7 @@ class TheoryRadar:
             auroc_prune=None,
             verbose=verbose,
             timeout=timeout,
+            objective=objective,
         )
 
         if result.target_met or time.time() - t0 < timeout * 0.8:
@@ -653,6 +695,7 @@ class TheoryRadar:
             max_expansions,
             auroc_prune=auroc_threshold,
             verbose=verbose,
+            objective=objective,
         )
 
     def _search(
@@ -664,8 +707,14 @@ class TheoryRadar:
         verbose: bool = True,
         timeout: float | None = None,
         youden_prune: bool = False,
+        objective: str = "f1",
     ) -> RadarResult:
         """Core A* search with DAG heuristic.
+
+        objective: "f1" ranks formulas by their best-threshold F1. "auc" ranks them
+        by direction-free AUROC. Under "auc" the F1 of a child is not computed during
+        the search (only for the formula returned), the heuristic is 0 once the AUROC
+        target is met and 1 before, and the result is never marked guaranteed.
 
         youden_prune: skip a child whose F1 ceiling from its measured Youden index
         (sound for every score, ERRATA.md 2026-09-03) is below the best F1 found so far.
@@ -674,7 +723,8 @@ class TheoryRadar:
         child itself when the child could have been the best."""
         t0 = time.time()
         mode = "youden" if youden_prune else ("strict" if auroc_prune is None else "fast")
-        guaranteed = auroc_prune is None and not youden_prune
+        use_auc = objective == "auc"
+        guaranteed = auroc_prune is None and not youden_prune and not use_auc
 
         X, y = self.X, self.y
         d = self.d
@@ -689,9 +739,17 @@ class TheoryRadar:
         ]
         dag = HeuristicDAG(heuristics)
 
+        def h_of(score, f1, auc, n_used, values):
+            if use_auc:
+                return 0 if (f1_target <= 0 or score >= f1_target) else 1
+            return dag(f1=f1, auroc=auc, n_features_used=n_used, values=values)
+
         # State
         frontier: list[_Node] = []
         best_f1 = 0.0
+        best_score = 0.0
+        best_auc = 0.5
+        best_values = None
         best_formula = ""
         best_depth = max_depth + 1
         expansions = 0
@@ -705,7 +763,8 @@ class TheoryRadar:
             vals = X[:, i]
             f1 = exact_optimal_f1(vals, actual)
             auc = auroc_safe(vals, actual)
-            h = dag(f1=f1, auroc=auc, n_features_used=1, values=vals)
+            score = auc if use_auc else f1
+            h = h_of(score, f1, auc, 1, vals)
 
             heapq.heappush(
                 frontier,
@@ -720,8 +779,8 @@ class TheoryRadar:
                 ),
             )
 
-            if f1 > best_f1:
-                best_f1 = f1
+            if score > best_score:
+                best_score, best_f1, best_auc, best_values = score, f1, auc, vals
                 best_formula = features[i]
                 best_depth = 1
 
@@ -737,7 +796,7 @@ class TheoryRadar:
             expansions += 1
 
             # A* optimality: if target met and this node is deeper, STOP
-            if f1_target > 0 and best_f1 >= f1_target and node.depth > best_depth:
+            if f1_target > 0 and best_score >= f1_target and node.depth > best_depth:
                 if verbose:
                     log.info("  OPTIMAL at depth %d (%d expansions)", best_depth, expansions)
                 break
@@ -771,16 +830,23 @@ class TheoryRadar:
                             pruned_youden += 1
                             continue
 
-                        cf = exact_optimal_f1(cv, actual)
+                        cf = 0.0 if use_auc else exact_optimal_f1(cv, actual)
+                        cs = ca if use_auc else cf
                         cnf = node.n_features + (1 if features[j] not in node.formula else 0)
-                        h = dag(f1=cf, auroc=ca, n_features_used=cnf, values=cv)
+                        h = h_of(cs, cf, ca, cnf, cv)
 
-                        if cf > best_f1:
-                            best_f1 = cf
+                        if cs > best_score:
+                            best_score, best_f1, best_auc, best_values = cs, cf, ca, cv
                             best_formula = cd
                             best_depth = node.depth + 1
                             if verbose:
-                                log.info("  NEW BEST: %s F1=%.4f d=%d", cd[:50], cf, node.depth + 1)
+                                log.info(
+                                    "  NEW BEST: %s %s=%.4f d=%d",
+                                    cd[:50],
+                                    objective,
+                                    cs,
+                                    node.depth + 1,
+                                )
 
                         heapq.heappush(
                             frontier,
@@ -808,8 +874,14 @@ class TheoryRadar:
 
                     ca = auroc_safe(cv, actual)
 
-                    # Monotone: reuse parent F1 (Theorem 1), still expand
-                    if uname in MONOTONE_OPS:
+                    # Monotone: reuse parent F1 (Theorem 1), still expand.
+                    # Under the AUROC objective the child's own AUROC is used.
+                    if use_auc:
+                        if auroc_prune is not None and ca < auroc_prune:
+                            pruned_auroc += 1
+                            continue
+                        cf = 0.0
+                    elif uname in MONOTONE_OPS:
                         cf = node.f1
                         pruned_monotone += 1
                     else:
@@ -825,10 +897,11 @@ class TheoryRadar:
                             continue
                         cf = exact_optimal_f1(cv, actual)
 
-                    h = dag(f1=cf, auroc=ca, n_features_used=node.n_features, values=cv)
+                    cs = ca if use_auc else cf
+                    h = h_of(cs, cf, ca, node.n_features, cv)
 
-                    if cf > best_f1:
-                        best_f1 = cf
+                    if cs > best_score:
+                        best_score, best_f1, best_auc, best_values = cs, cf, ca, cv
                         best_formula = cd
                         best_depth = node.depth + 1
 
@@ -851,10 +924,13 @@ class TheoryRadar:
                 log.info(
                     "  [%d] best=%.4f d=%d frontier=%d",
                     expansions,
-                    best_f1,
+                    best_score,
                     best_depth,
                     len(frontier),
                 )
+
+        if use_auc and best_values is not None:
+            best_f1 = exact_optimal_f1(best_values, actual)
 
         elapsed = time.time() - t0
 
@@ -867,9 +943,12 @@ class TheoryRadar:
             mode=mode,
             guaranteed=guaranteed,
             target=f1_target,
-            target_met=best_f1 >= f1_target if f1_target > 0 else True,
+            target_met=best_score >= f1_target if f1_target > 0 else True,
             pruned_monotone=pruned_monotone,
             pruned_auroc=pruned_auroc,
             pruned_youden=pruned_youden,
             heuristic_stats=dag.stats,
+            auc=best_auc,
+            objective=objective,
+            score=best_score,
         )

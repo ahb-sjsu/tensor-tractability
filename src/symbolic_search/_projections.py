@@ -1,6 +1,6 @@
 """Feature projection methods for Theory Radar.
 
-Provides PCA, Tucker, kernel, and neural projections that allow
+Provides PCA, PLS, Tucker, kernel, neural and Mahalanobis projections that allow
 formulas to access all original features through learned projections.
 """
 
@@ -246,6 +246,89 @@ class SparsePCAProjection(Projection):
         return [f"sp{i}" for i in range(self.n_components)]
 
 
+class MahalanobisProjection(Projection):
+    """Mahalanobis distances to the two class centroids.
+
+    Supervised, like PLS: the centroids and covariances come from the labelled
+    rows it is fitted on, so fit it on training rows only. A formula over raw
+    columns treats each column on its own scale. These columns give it distance
+    measured in the covariance of the data, so correlated columns and columns
+    on different scales are weighed as the data weighs them.
+
+    Six columns, whatever n_components is:
+
+        maha_pos, maha_neg      distance to the positive and to the negative
+                                centroid in the pooled within-class covariance
+        maha_lin                maha_neg^2 - maha_pos^2, which is Fisher's linear
+                                discriminant up to a constant
+        maha_pos_own, maha_neg_own
+                                distance to each centroid in that class's own
+                                covariance
+        maha_quad               the quadratic discriminant: maha_neg_own^2 -
+                                maha_pos_own^2 + log det S_neg - log det S_pos
+
+    Each covariance S is replaced by S + shrinkage * (trace(S) / d) * I so that
+    it can be inverted when columns are collinear.
+    """
+
+    NAMES = ["maha_pos", "maha_neg", "maha_lin", "maha_pos_own", "maha_neg_own", "maha_quad"]
+
+    def __init__(self, n_components: int = 6, shrinkage: float = 1e-3):
+        self.n_components = len(self.NAMES)
+        self.shrinkage = shrinkage
+        self._y = None
+
+    def set_labels(self, y: NDArray):
+        self._y = np.asarray(y, dtype=np.float64) > 0.5
+
+    def _regularised(self, S: NDArray) -> NDArray:
+        d = S.shape[0]
+        scale = float(np.trace(S)) / d
+        return S + self.shrinkage * (scale if scale > 0 else 1.0) * np.eye(d)
+
+    def fit_transform(self, X: NDArray) -> NDArray:
+        if self._y is None:
+            raise ValueError("MahalanobisProjection needs labels: call set_labels(y) first.")
+        X = np.asarray(X, dtype=np.float64)
+        pos, neg = X[self._y], X[~self._y]
+        if len(pos) < 2 or len(neg) < 2:
+            raise ValueError("MahalanobisProjection needs at least two rows of each class.")
+        self._mu_pos, self._mu_neg = pos.mean(axis=0), neg.mean(axis=0)
+        S_pos = np.atleast_2d(np.cov(pos, rowvar=False))
+        S_neg = np.atleast_2d(np.cov(neg, rowvar=False))
+        S_pool = ((len(pos) - 1) * S_pos + (len(neg) - 1) * S_neg) / (len(X) - 2)
+        S_pos, S_neg, S_pool = (self._regularised(S) for S in (S_pos, S_neg, S_pool))
+        self._P_pool = np.linalg.inv(S_pool)
+        self._P_pos = np.linalg.inv(S_pos)
+        self._P_neg = np.linalg.inv(S_neg)
+        self._logdet = float(np.linalg.slogdet(S_neg)[1] - np.linalg.slogdet(S_pos)[1])
+        return self.transform(X)
+
+    @staticmethod
+    def _sq(D: NDArray, P: NDArray) -> NDArray:
+        return np.maximum(np.einsum("ij,jk,ik->i", D, P, D), 0.0)
+
+    def transform(self, X: NDArray) -> NDArray:
+        X = np.asarray(X, dtype=np.float64)
+        dp, dn = X - self._mu_pos, X - self._mu_neg
+        pos2, neg2 = self._sq(dp, self._P_pool), self._sq(dn, self._P_pool)
+        pos_own2, neg_own2 = self._sq(dp, self._P_pos), self._sq(dn, self._P_neg)
+        return np.column_stack(
+            [
+                np.sqrt(pos2),
+                np.sqrt(neg2),
+                neg2 - pos2,
+                np.sqrt(pos_own2),
+                np.sqrt(neg_own2),
+                neg_own2 - pos_own2 + self._logdet,
+            ]
+        )
+
+    @property
+    def names(self) -> list[str]:
+        return list(self.NAMES)
+
+
 PROJECTIONS = {
     "pca": PCAProjection,
     "pls": PLSProjection,
@@ -253,4 +336,5 @@ PROJECTIONS = {
     "kernel": KernelProjection,
     "neural": NeuralProjection,
     "sparse_pca": SparsePCAProjection,
+    "mahalanobis": MahalanobisProjection,
 }
